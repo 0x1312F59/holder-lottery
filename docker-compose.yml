@@ -1,0 +1,120 @@
+# Holder Lottery, fully local: chain, contracts, database, web app, indexer and keeper.
+#
+#   docker compose up --build      then open http://localhost:8080
+#   docker compose down -v         stop and erase the chain and the database
+#
+# Override host ports with APP_PORT and ANVIL_PORT if 8080 or 8545 are taken.
+
+name: holder-lottery
+
+x-web: &web
+  build: ./web
+  restart: unless-stopped
+  environment: &web-env
+    APP_NAME: Holder Lottery
+    APP_URL: http://localhost:${APP_PORT:-8080}
+    DB_CONNECTION: pgsql
+    DB_HOST: postgres
+    DB_DATABASE: lottery
+    DB_USERNAME: lottery
+    DB_PASSWORD: lottery
+    CACHE_STORE: database
+    QUEUE_CONNECTION: sync
+    # No logins and no server-side state per visitor: the pages are a SPA over a public API.
+    SESSION_DRIVER: array
+    RPC_URL: http://anvil:8545
+    PUBLIC_RPC_URL: http://localhost:${ANVIL_PORT:-8545}
+    DEPLOYMENT_FILE: /deployments/local.json
+    DEMO_MODE: "true"
+    # Anvil's public development account 1. It exists only on this local chain and pays gas
+    # for closing and drawing rounds.
+    KEEPER_PRIVATE_KEY: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+  volumes:
+    - deployments:/deployments:ro
+    - storage:/app/storage/app
+
+services:
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:v1.10.1
+    restart: unless-stopped
+    # One block per second; state survives restarts.
+    entrypoint: ["anvil", "--host", "0.0.0.0", "--port", "8545", "--block-time", "1",
+                 "--state", "/data/anvil-state.json", "--state-interval", "10"]
+    ports:
+      - "127.0.0.1:${ANVIL_PORT:-8545}:8545"
+    volumes:
+      - chain:/data
+    healthcheck:
+      test: ["CMD", "cast", "chain-id", "--rpc-url", "http://localhost:8545"]
+      interval: 2s
+      retries: 30
+
+  deploy:
+    build:
+      context: .
+      dockerfile: docker/deploy.Dockerfile
+    environment:
+      RPC_URL: http://anvil:8545
+    volumes:
+      - deployments:/app/deployments
+    depends_on:
+      anvil:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: lottery
+      POSTGRES_PASSWORD: lottery
+      POSTGRES_DB: lottery
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "lottery"]
+      interval: 2s
+      retries: 30
+
+  app:
+    <<: *web
+    environment:
+      <<: *web-env
+      RUN_MIGRATIONS: "true"
+    ports:
+      - "${APP_PORT:-8080}:80"
+    depends_on:
+      deploy:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1/api/health"]
+      interval: 3s
+      retries: 10
+      start_period: 2m
+      start_interval: 2s
+
+  indexer:
+    <<: *web
+    healthcheck:
+      disable: true  # the image's check is for the web server, which these roles do not run
+    command: ["php", "artisan", "lottery:index"]
+    depends_on:
+      app:
+        condition: service_healthy
+
+  keeper:
+    <<: *web
+    healthcheck:
+      disable: true
+    # On first start it replays the demo's first weeks, then keeps rounds moving.
+    command: ["php", "artisan", "lottery:keep"]
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  chain:
+  deployments:
+  database:
+  storage:
